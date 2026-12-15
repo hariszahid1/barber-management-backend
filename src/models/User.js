@@ -13,6 +13,13 @@ const userSchema = new mongoose.Schema(
       default: 'customer',
     },
     isActive: { type: Boolean, default: true },
+    // active | inactive | suspended. isActive stays the flag auth checks.
+    status: {
+      type: String,
+      enum: ['active', 'inactive', 'suspended'],
+      default: 'active',
+    },
+    statusReason: { type: String, default: '', trim: true },
   },
   { timestamps: true }
 );
@@ -22,6 +29,11 @@ userSchema.pre('save', async function hashPassword(next) {
   this.password = await bcrypt.hash(this.password, 10);
   return next();
 });
+
+userSchema.methods.accountStatus = function accountStatus() {
+  if (this.isActive) return 'active';
+  return this.status === 'suspended' ? 'suspended' : 'inactive';
+};
 
 userSchema.methods.matchPassword = async function matchPassword(enteredPassword) {
   return bcrypt.compare(enteredPassword, this.password);

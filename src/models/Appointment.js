@@ -27,13 +27,15 @@ const appointmentSchema = new mongoose.Schema(
       enum: ['pending', 'confirmed', 'rejected', 'cancelled', 'completed'],
       default: 'confirmed',
     },
-    notes: { type: String, default: '', trim: true },
+    price: { type: Number, default: null }, // service price snapshot at booking time
+    notes: { type: String, default: '', trim: true, maxlength: 500 },
     cancelledBy: {
       type: String,
       enum: ['customer', 'barber', 'admin', null],
       default: null,
     },
     cancelReason: { type: String, default: '' },
+    rescheduleCount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

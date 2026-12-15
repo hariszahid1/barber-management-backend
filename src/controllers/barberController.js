@@ -1,31 +1,71 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const BarberProfile = require('../models/BarberProfile');
 const Service = require('../models/Service');
 const Appointment = require('../models/Appointment');
-const { generateSlots } = require('../utils/time');
+const Settings = require('../models/Settings');
+const { logActivity } = require('../services/events');
+const {
+  ACTIVE,
+  bumpDayLock,
+  earliestBookable,
+  lastBookableDate,
+} = require('../services/scheduling');
+const {
+  generateSlots,
+  isValidDate,
+  isValidTime,
+  toMinutes,
+  dayOfWeek,
+  addDays,
+  rangesOverlap,
+  todayString,
+} = require('../utils/time');
 
-const populateBarber = async (userId) => {
-  const user = await User.findById(userId).select('-password');
-  const profile = await BarberProfile.findOne({ user: userId });
-  const services = await Service.find({ barber: userId, isActive: true }).sort({ price: 1 });
-  return { user, profile, services };
-};
+const publicBarber = (user, profile, services) => ({
+  id: user._id,
+  name: user.name,
+  phone: user.phone,
+  shopName: profile.shopName,
+  bio: profile.bio,
+  address: profile.address,
+  city: profile.city,
+  specialties: profile.specialties,
+  slotDurationMinutes: profile.slotDurationMinutes,
+  autoConfirm: profile.autoConfirm,
+  workingHours: profile.workingHours,
+  services,
+  priceFrom: services.length ? Math.min(...services.map((s) => s.price)) : null,
+  memberSince: profile.createdAt,
+});
 
 exports.listBarbers = async (req, res, next) => {
   try {
     const { city, q } = req.query;
     const profiles = await BarberProfile.find({ isApproved: true }).populate(
       'user',
-      'name email phone isActive'
+      'name phone isActive role'
     );
 
-    let results = profiles.filter((p) => p.user && p.user.isActive);
+    let results = profiles.filter((p) => p.user && p.user.isActive && p.user.role === 'barber');
 
     if (city) {
-      results = results.filter((p) =>
-        (p.city || '').toLowerCase().includes(String(city).toLowerCase())
-      );
+      const c = String(city).toLowerCase();
+      results = results.filter((p) => (p.city || '').toLowerCase().includes(c));
     }
+
+    const services = await Service.find({
+      barber: { $in: results.map((p) => p.user._id) },
+      isActive: true,
+    })
+      .select('barber name description price durationMinutes')
+      .sort({ price: 1 });
+    const byBarber = new Map();
+    services.forEach((s) => {
+      const key = String(s.barber);
+      if (!byBarber.has(key)) byBarber.set(key, []);
+      byBarber.get(key).push(s);
+    });
 
     if (q) {
       const query = String(q).toLowerCase();
@@ -33,32 +73,18 @@ exports.listBarbers = async (req, res, next) => {
         (p) =>
           p.shopName.toLowerCase().includes(query) ||
           p.user.name.toLowerCase().includes(query) ||
-          (p.specialties || []).some((s) => s.toLowerCase().includes(query))
+          (p.city || '').toLowerCase().includes(query) ||
+          (p.specialties || []).some((s) => s.toLowerCase().includes(query)) ||
+          (byBarber.get(String(p.user._id)) || []).some((s) => s.name.toLowerCase().includes(query))
       );
     }
 
-    const withServices = await Promise.all(
-      results.map(async (profile) => {
-        const services = await Service.find({ barber: profile.user._id, isActive: true }).select(
-          'name price durationMinutes'
-        );
-        return {
-          id: profile.user._id,
-          name: profile.user.name,
-          email: profile.user.email,
-          phone: profile.user.phone,
-          shopName: profile.shopName,
-          bio: profile.bio,
-          address: profile.address,
-          city: profile.city,
-          specialties: profile.specialties,
-          slotDurationMinutes: profile.slotDurationMinutes,
-          services,
-        };
-      })
-    );
+    const cities = [...new Set(profiles.map((p) => p.city).filter(Boolean))].sort();
 
-    return res.json({ barbers: withServices });
+    return res.json({
+      barbers: results.map((p) => publicBarber(p.user, p, byBarber.get(String(p.user._id)) || [])),
+      cities,
+    });
   } catch (error) {
     return next(error);
   }
@@ -66,25 +92,29 @@ exports.listBarbers = async (req, res, next) => {
 
 exports.getBarber = async (req, res, next) => {
   try {
-    const data = await populateBarber(req.params.id);
-    if (!data.user || data.user.role !== 'barber' || !data.user.isActive || !data.profile) {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: 'Barber not found' });
+    }
+    const [user, profile, services, settings] = await Promise.all([
+      User.findById(req.params.id),
+      BarberProfile.findOne({ user: req.params.id }),
+      Service.find({ barber: req.params.id, isActive: true }).sort({ price: 1 }),
+      Settings.get(),
+    ]);
+    if (!user || user.role !== 'barber' || !user.isActive || !profile || !profile.isApproved) {
       return res.status(404).json({ message: 'Barber not found' });
     }
 
+    const completedCount = await Appointment.countDocuments({
+      barber: user._id,
+      status: 'completed',
+    });
+
     return res.json({
-      barber: {
-        id: data.user._id,
-        name: data.user.name,
-        email: data.user.email,
-        phone: data.user.phone,
-        shopName: data.profile.shopName,
-        bio: data.profile.bio,
-        address: data.profile.address,
-        city: data.profile.city,
-        specialties: data.profile.specialties,
-        slotDurationMinutes: data.profile.slotDurationMinutes,
-        workingHours: data.profile.workingHours,
-        services: data.services,
+      barber: { ...publicBarber(user, profile, services), completedCount },
+      booking: {
+        lastBookableDate: lastBookableDate(settings),
+        cancellationCutoffHours: settings.cancellationCutoffHours,
       },
     });
   } catch (error) {
@@ -94,26 +124,50 @@ exports.getBarber = async (req, res, next) => {
 
 exports.getMyProfile = async (req, res, next) => {
   try {
-    const data = await populateBarber(req.user._id);
-    if (!data.profile) {
-      return res.status(404).json({ message: 'Barber profile not found' });
-    }
+    const [profile, services] = await Promise.all([
+      BarberProfile.findOne({ user: req.user._id }),
+      Service.find({ barber: req.user._id }).sort({ createdAt: -1 }),
+    ]);
+    if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
+
+    const today = todayString();
+    const obj = profile.toObject();
+    obj.blockedSlots = obj.blockedSlots
+      .filter((b) => b.date >= today)
+      .sort((a, b) => (a.date + a.startTime).localeCompare(b.date + b.startTime));
 
     return res.json({
       profile: {
-        ...data.profile.toObject(),
+        ...obj,
         user: {
-          id: data.user._id,
-          name: data.user.name,
-          email: data.user.email,
-          phone: data.user.phone,
+          id: req.user._id,
+          name: req.user.name,
+          email: req.user.email,
+          phone: req.user.phone,
         },
-        services: data.services,
+        services,
       },
     });
   } catch (error) {
     return next(error);
   }
+};
+
+const validateWorkingHours = (hours) => {
+  if (!Array.isArray(hours)) return 'workingHours must be an array';
+  const days = new Set();
+  for (const h of hours) {
+    if (!Number.isInteger(h.day) || h.day < 0 || h.day > 6) return 'Invalid day in working hours';
+    if (days.has(h.day)) return 'Each day can appear only once';
+    days.add(h.day);
+    if (h.isOpen) {
+      if (!isValidTime(h.openTime) || !isValidTime(h.closeTime)) return 'Invalid working hours time';
+      if (toMinutes(h.openTime) >= toMinutes(h.closeTime)) {
+        return 'Closing time must be after opening time';
+      }
+    }
+  }
+  return null;
 };
 
 exports.updateMyProfile = async (req, res, next) => {
@@ -126,26 +180,49 @@ exports.updateMyProfile = async (req, res, next) => {
       'specialties',
       'slotDurationMinutes',
       'workingHours',
+      'autoConfirm',
     ];
     const updates = {};
     allowed.forEach((key) => {
       if (req.body[key] !== undefined) updates[key] = req.body[key];
     });
 
+    if (updates.shopName !== undefined && !String(updates.shopName).trim()) {
+      return res.status(400).json({ message: 'Shop name is required' });
+    }
+    if (updates.specialties !== undefined) {
+      if (!Array.isArray(updates.specialties)) {
+        return res.status(400).json({ message: 'specialties must be a list' });
+      }
+      updates.specialties = [
+        ...new Set(updates.specialties.map((s) => String(s).trim()).filter(Boolean)),
+      ].slice(0, 12);
+    }
+    if (updates.workingHours !== undefined) {
+      const err = validateWorkingHours(updates.workingHours);
+      if (err) return res.status(400).json({ message: err });
+    }
+    if (updates.autoConfirm !== undefined) updates.autoConfirm = Boolean(updates.autoConfirm);
+
     const profile = await BarberProfile.findOneAndUpdate({ user: req.user._id }, updates, {
       new: true,
       runValidators: true,
     });
+    if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
 
-    if (!profile) {
-      return res.status(404).json({ message: 'Barber profile not found' });
-    }
-
-    if (req.body.name || req.body.phone) {
-      if (req.body.name) req.user.name = req.body.name;
-      if (req.body.phone !== undefined) req.user.phone = req.body.phone;
+    if (req.body.name !== undefined || req.body.phone !== undefined) {
+      if (req.body.name !== undefined) {
+        if (!String(req.body.name).trim()) return res.status(400).json({ message: 'Name is required' });
+        req.user.name = String(req.body.name).trim();
+      }
+      if (req.body.phone !== undefined) req.user.phone = String(req.body.phone).trim();
       await req.user.save();
     }
+
+    await logActivity(req.user, 'barber.profile_updated', `${req.user.name} updated ${profile.shopName}`, {
+      entityType: 'BarberProfile',
+      entityId: profile._id,
+    });
 
     return res.json({ profile });
   } catch (error) {
@@ -155,17 +232,55 @@ exports.updateMyProfile = async (req, res, next) => {
 
 exports.addBlockedSlot = async (req, res, next) => {
   try {
-    const { date, startTime, endTime, reason } = req.body;
-    if (!date || !startTime || !endTime) {
-      return res.status(400).json({ message: 'date, startTime and endTime are required' });
+    const { date, endDate, allDay, reason } = req.body;
+    let { startTime, endTime } = req.body;
+    if (allDay) {
+      startTime = '00:00';
+      endTime = '24:00';
+    }
+
+    if (!isValidDate(date) || (endDate && !isValidDate(endDate))) {
+      return res.status(400).json({ message: 'Valid date is required (YYYY-MM-DD)' });
+    }
+    if (!isValidTime(startTime) || !isValidTime(endTime) || toMinutes(startTime) >= toMinutes(endTime)) {
+      return res.status(400).json({ message: 'End time must be after start time' });
+    }
+    if (date < todayString()) {
+      return res.status(400).json({ message: 'You cannot block time in the past' });
+    }
+
+    const last = endDate || date;
+    if (last < date) return res.status(400).json({ message: 'End date must be on or after start date' });
+
+    const dates = [];
+    for (let d = date; d <= last; d = addDays(d, 1)) {
+      dates.push(d);
+      if (dates.length > 60) {
+        return res.status(400).json({ message: 'You can block at most 60 days at once' });
+      }
     }
 
     const profile = await BarberProfile.findOne({ user: req.user._id });
     if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
 
-    profile.blockedSlots.push({ date, startTime, endTime, reason: reason || 'Unavailable' });
+    const label = String(reason || '').trim().slice(0, 80) || (allDay ? 'Day off' : 'Unavailable');
+    dates.forEach((d) => profile.blockedSlots.push({ date: d, startTime, endTime, reason: label }));
     await profile.save();
-    return res.status(201).json({ blockedSlots: profile.blockedSlots });
+    await Promise.all(dates.map((d) => bumpDayLock(req.user._id, d)));
+
+    const existing = await Appointment.find({
+      barber: req.user._id,
+      date: { $in: dates },
+      status: { $in: ACTIVE },
+    }).select('date startTime endTime');
+    const conflicts = existing.filter((a) => rangesOverlap(startTime, endTime, a.startTime, a.endTime)).length;
+
+    await logActivity(req.user, 'barber.time_blocked', `${req.user.name} blocked ${dates.length} day(s) from ${date}`, {
+      entityType: 'BarberProfile',
+      entityId: profile._id,
+    });
+
+    return res.status(201).json({ blockedSlots: profile.blockedSlots, conflicts });
   } catch (error) {
     return next(error);
   }
@@ -176,9 +291,13 @@ exports.removeBlockedSlot = async (req, res, next) => {
     const profile = await BarberProfile.findOne({ user: req.user._id });
     if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
 
+    const before = profile.blockedSlots.length;
     profile.blockedSlots = profile.blockedSlots.filter(
       (slot) => String(slot._id) !== String(req.params.slotId)
     );
+    if (profile.blockedSlots.length === before) {
+      return res.status(404).json({ message: 'Blocked time not found' });
+    }
     await profile.save();
     return res.json({ blockedSlots: profile.blockedSlots });
   } catch (error) {
@@ -189,25 +308,35 @@ exports.removeBlockedSlot = async (req, res, next) => {
 exports.getAvailability = async (req, res, next) => {
   try {
     const { date, serviceId } = req.query;
-    if (!date) return res.status(400).json({ message: 'date query param is required (YYYY-MM-DD)' });
+    if (!isValidDate(date)) {
+      return res.status(400).json({ message: 'date query param is required (YYYY-MM-DD)' });
+    }
 
     const barberId = req.params.id;
-    const barber = await User.findById(barberId);
-    const profile = await BarberProfile.findOne({ user: barberId });
+    if (!mongoose.isValidObjectId(barberId)) return res.status(404).json({ message: 'Barber not found' });
+
+    const [barber, profile, settings] = await Promise.all([
+      User.findById(barberId),
+      BarberProfile.findOne({ user: barberId }),
+      Settings.get(),
+    ]);
 
     if (!barber || barber.role !== 'barber' || !barber.isActive || !profile || !profile.isApproved) {
       return res.status(404).json({ message: 'Barber not found' });
     }
 
-    const day = new Date(`${date}T00:00:00`).getDay();
-    const hours = profile.workingHours.find((h) => h.day === day);
+    if (date < todayString() || date > lastBookableDate(settings)) {
+      return res.json({ date, slots: [], message: 'This date is outside the booking window' });
+    }
 
+    const hours = profile.workingHours.find((h) => h.day === dayOfWeek(date));
     if (!hours || !hours.isOpen) {
-      return res.json({ date, slots: [], message: 'Barber is closed on this day' });
+      return res.json({ date, slots: [], message: 'Closed on this day' });
     }
 
     let duration = profile.slotDurationMinutes;
     if (serviceId) {
+      if (!mongoose.isValidObjectId(serviceId)) return res.status(404).json({ message: 'Service not found' });
       const service = await Service.findOne({ _id: serviceId, barber: barberId, isActive: true });
       if (!service) return res.status(404).json({ message: 'Service not found' });
       duration = service.durationMinutes;
@@ -216,25 +345,31 @@ exports.getAvailability = async (req, res, next) => {
     const appointments = await Appointment.find({
       barber: barberId,
       date,
-      status: { $in: ['pending', 'confirmed'] },
+      status: { $in: ACTIVE },
     }).select('startTime endTime');
-
-    const blocked = profile.blockedSlots.filter((b) => b.date === date);
 
     const slots = generateSlots({
       openTime: hours.openTime,
       closeTime: hours.closeTime,
       durationMinutes: duration,
+      stepMinutes: profile.slotDurationMinutes,
       booked: appointments,
-      blocked,
+      blocked: profile.blockedSlots.filter((b) => b.date === date),
+      earliest: earliestBookable(settings),
+      date,
     });
+
+    const allDayBlock = profile.blockedSlots.find(
+      (b) => b.date === date && toMinutes(b.startTime) <= toMinutes(hours.openTime) && toMinutes(b.endTime) >= toMinutes(hours.closeTime)
+    );
 
     return res.json({
       date,
       durationMinutes: duration,
       openTime: hours.openTime,
       closeTime: hours.closeTime,
-      slots,
+      slots: allDayBlock ? [] : slots,
+      message: allDayBlock ? `Unavailable: ${allDayBlock.reason}` : undefined,
     });
   } catch (error) {
     return next(error);

@@ -13,7 +13,12 @@ const protect = async (req, res, next) => {
     const user = await User.findById(decoded.id);
 
     if (!user || !user.isActive) {
-      return res.status(401).json({ message: 'Not authorized, account inactive' });
+      return res.status(401).json({
+        message:
+          user && user.accountStatus() === 'suspended'
+            ? 'Your account has been suspended'
+            : 'Not authorized, account inactive',
+      });
     }
 
     req.user = user;
