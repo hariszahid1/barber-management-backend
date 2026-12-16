@@ -369,7 +369,8 @@ exports.getAvailability = async (req, res, next) => {
       openTime: hours.openTime,
       closeTime: hours.closeTime,
       slots: allDayBlock ? [] : slots,
-      message: allDayBlock ? `Unavailable: ${allDayBlock.reason}` : undefined,
+      // Time-off reasons are private to the barber (see /me/profile); this endpoint is public.
+      message: allDayBlock ? 'Unavailable' : undefined,
     });
   } catch (error) {
     return next(error);
