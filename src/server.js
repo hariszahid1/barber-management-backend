@@ -10,6 +10,8 @@ const barberRoutes = require('./routes/barberRoutes');
 const serviceRoutes = require('./routes/serviceRoutes');
 const appointmentRoutes = require('./routes/appointmentRoutes');
 const adminRoutes = require('./routes/adminRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
+const settingsRoutes = require('./routes/settingsRoutes');
 
 const app = express();
 
@@ -19,7 +21,19 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+app.disable('x-powered-by');
+if (process.env.TRUST_PROXY !== undefined && process.env.TRUST_PROXY !== '') {
+  // Number of proxy hops to trust; 0 (or anything not a whole number) trusts none
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set('trust proxy', Number.isInteger(hops) && hops > 0 ? hops : false);
+}
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  next();
+});
+app.use(express.json({ limit: '100kb' }));
 app.use(morgan('dev'));
 
 app.get('/api/health', (req, res) => {
@@ -31,6 +45,10 @@ app.use('/api/barbers', barberRoutes);
 app.use('/api/services', serviceRoutes);
 app.use('/api/appointments', appointmentRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/settings', settingsRoutes);
+
+app.use('/api', (req, res) => res.status(404).json({ message: 'Route not found' }));
 
 app.use(errorHandler);
 

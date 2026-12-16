@@ -50,6 +50,8 @@ const barberProfileSchema = new mongoose.Schema(
         })),
     },
     blockedSlots: { type: [blockedSlotSchema], default: [] },
+    // When false, new bookings arrive as 'pending' and the barber accepts/rejects them
+    autoConfirm: { type: Boolean, default: true },
     isApproved: { type: Boolean, default: true },
   },
   { timestamps: true }
