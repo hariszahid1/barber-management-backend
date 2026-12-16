@@ -7,7 +7,7 @@ const Settings = require('../models/Settings');
 const { logActivity } = require('../services/events');
 const {
   ACTIVE,
-  bumpDayLock,
+  withDayLocks,
   earliestBookable,
   lastBookableDate,
 } = require('../services/scheduling');
@@ -260,20 +260,28 @@ exports.addBlockedSlot = async (req, res, next) => {
       }
     }
 
-    const profile = await BarberProfile.findOne({ user: req.user._id });
-    if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
-
     const label = String(reason || '').trim().slice(0, 80) || (allDay ? 'Day off' : 'Unavailable');
-    dates.forEach((d) => profile.blockedSlots.push({ date: d, startTime, endTime, reason: label }));
-    await profile.save();
-    await Promise.all(dates.map((d) => bumpDayLock(req.user._id, d)));
 
-    const existing = await Appointment.find({
-      barber: req.user._id,
-      date: { $in: dates },
-      status: { $in: ACTIVE },
-    }).select('date startTime endTime');
-    const conflicts = existing.filter((a) => rangesOverlap(startTime, endTime, a.startTime, a.endTime)).length;
+    // Hold the affected days so no booking validated against the old time-off
+    // can commit into the newly blocked range after it is saved.
+    const result = await withDayLocks(req.user._id, dates, async () => {
+      const current = await BarberProfile.findOne({ user: req.user._id });
+      if (!current) return null;
+      dates.forEach((d) => current.blockedSlots.push({ date: d, startTime, endTime, reason: label }));
+      await current.save();
+
+      const existing = await Appointment.find({
+        barber: req.user._id,
+        date: { $in: dates },
+        status: { $in: ACTIVE },
+      }).select('date startTime endTime');
+      return {
+        profile: current,
+        conflicts: existing.filter((a) => rangesOverlap(startTime, endTime, a.startTime, a.endTime)).length,
+      };
+    });
+    if (!result) return res.status(404).json({ message: 'Barber profile not found' });
+    const { profile, conflicts } = result;
 
     await logActivity(req.user, 'barber.time_blocked', `${req.user.name} blocked ${dates.length} day(s) from ${date}`, {
       entityType: 'BarberProfile',

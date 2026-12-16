@@ -12,6 +12,12 @@ const errorHandler = (err, req, res, next) => {
     return res.status(400).json({ message: `Invalid ${err.path}` });
   }
 
+  if (err.name === 'VersionError') {
+    return res
+      .status(409)
+      .json({ message: 'This appointment was just changed by someone else. Refresh and try again.' });
+  }
+
   if (err.code === 11000) {
     const field = Object.keys(err.keyPattern || {})[0] || 'field';
     return res.status(409).json({

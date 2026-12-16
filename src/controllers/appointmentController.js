@@ -5,9 +5,15 @@ const BarberProfile = require('../models/BarberProfile');
 const User = require('../models/User');
 const Settings = require('../models/Settings');
 const HttpError = require('../utils/httpError');
-const { ACTIVE, assertSlotBookable, withDayLock, hoursUntil } = require('../services/scheduling');
+const {
+  ACTIVE,
+  assertSlotBookable,
+  withDayLock,
+  withDayLocks,
+  hoursUntil,
+} = require('../services/scheduling');
 const { notify, logActivity } = require('../services/events');
-const { toDateTime } = require('../utils/time');
+const { toDateTime, isValidDate } = require('../utils/time');
 
 const populateQuery = [
   { path: 'customer', select: 'name email phone' },
@@ -66,6 +72,7 @@ exports.bookAppointment = async (req, res, next) => {
     if (!isId(barberId) || !isId(serviceId)) {
       return res.status(400).json({ message: 'Invalid barber or service' });
     }
+    if (!isValidDate(date)) return res.status(400).json({ message: 'Invalid date, expected YYYY-MM-DD' });
 
     const [barber, profile, service, settings] = await Promise.all([
       User.findById(barberId),
@@ -79,11 +86,15 @@ exports.bookAppointment = async (req, res, next) => {
     }
     if (!service) return res.status(404).json({ message: 'Service not found' });
 
-    const status = profile.autoConfirm ? 'confirmed' : 'pending';
+    let status = 'pending';
 
     const appointment = await withDayLock(barberId, date, async () => {
+      // Re-read inside the lock: hours or time-off may have changed since the request started
+      const current = await BarberProfile.findOne({ user: barberId, isApproved: true });
+      if (!current) throw new HttpError(404, 'Barber not available');
+      status = current.autoConfirm ? 'confirmed' : 'pending';
       const endTime = await assertSlotBookable({
-        profile,
+        profile: current,
         date,
         startTime,
         durationMinutes: service.durationMinutes,
@@ -100,7 +111,7 @@ exports.bookAppointment = async (req, res, next) => {
         status,
         notes: String(notes || '').slice(0, 500),
       });
-      return { value: created, rollback: () => Appointment.deleteOne({ _id: created._id }) };
+      return created;
     });
 
     const when = prettyWhen(appointment);
@@ -248,6 +259,7 @@ exports.reschedule = async (req, res, next) => {
     if (!date || !startTime) {
       return res.status(400).json({ message: 'date and startTime are required' });
     }
+    if (!isValidDate(date)) return res.status(400).json({ message: 'Invalid date, expected YYYY-MM-DD' });
 
     const appointment = await Appointment.findById(req.params.id).populate('service');
     if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
@@ -271,18 +283,15 @@ exports.reschedule = async (req, res, next) => {
       });
     }
 
-    const previous = {
-      date: appointment.date,
-      startTime: appointment.startTime,
-      endTime: appointment.endTime,
-      status: appointment.status,
-      rescheduleCount: appointment.rescheduleCount,
-    };
     const oldWhen = prettyWhen(appointment);
 
-    await withDayLock(appointment.barber, date, async () => {
+    // Hold the original day too: the move frees that slot, and nothing may book
+    // or change it until the move is final. A stale copy fails save() (VersionError).
+    await withDayLocks(appointment.barber, [appointment.date, date], async () => {
+      const current = await BarberProfile.findOne({ user: appointment.barber });
+      if (!current) throw new HttpError(404, 'Barber profile not found');
       const endTime = await assertSlotBookable({
-        profile,
+        profile: current,
         date,
         startTime,
         durationMinutes: appointment.service.durationMinutes,
@@ -294,15 +303,8 @@ exports.reschedule = async (req, res, next) => {
       appointment.endTime = endTime;
       appointment.rescheduleCount = (appointment.rescheduleCount || 0) + 1;
       // A customer-initiated move needs fresh approval from barbers who review bookings
-      if (actorRole === 'customer' && !profile.autoConfirm) appointment.status = 'pending';
+      if (actorRole === 'customer' && !current.autoConfirm) appointment.status = 'pending';
       await appointment.save();
-      return {
-        value: appointment,
-        rollback: async () => {
-          Object.assign(appointment, previous);
-          await appointment.save();
-        },
-      };
     });
 
     const when = prettyWhen(appointment);
