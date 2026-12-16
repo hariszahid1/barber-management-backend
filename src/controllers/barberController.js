@@ -5,6 +5,7 @@ const Service = require('../models/Service');
 const Appointment = require('../models/Appointment');
 const Settings = require('../models/Settings');
 const { logActivity } = require('../services/events');
+const parseBool = require('../utils/parseBool');
 const {
   ACTIVE,
   withDayLocks,
@@ -47,7 +48,8 @@ exports.listBarbers = async (req, res, next) => {
       'name phone isActive role'
     );
 
-    let results = profiles.filter((p) => p.user && p.user.isActive && p.user.role === 'barber');
+    const listable = profiles.filter((p) => p.user && p.user.isActive && p.user.role === 'barber');
+    let results = listable;
 
     if (city) {
       const c = String(city).toLowerCase();
@@ -79,7 +81,7 @@ exports.listBarbers = async (req, res, next) => {
       );
     }
 
-    const cities = [...new Set(profiles.map((p) => p.city).filter(Boolean))].sort();
+    const cities = [...new Set(listable.map((p) => p.city).filter(Boolean))].sort();
 
     return res.json({
       barbers: results.map((p) => publicBarber(p.user, p, byBarber.get(String(p.user._id)) || [])),
@@ -202,7 +204,16 @@ exports.updateMyProfile = async (req, res, next) => {
       const err = validateWorkingHours(updates.workingHours);
       if (err) return res.status(400).json({ message: err });
     }
-    if (updates.autoConfirm !== undefined) updates.autoConfirm = Boolean(updates.autoConfirm);
+    if (updates.autoConfirm !== undefined) {
+      updates.autoConfirm = parseBool(updates.autoConfirm);
+      if (updates.autoConfirm === undefined) {
+        return res.status(400).json({ message: 'autoConfirm must be true or false' });
+      }
+    }
+    // Validate the name before anything is saved
+    if (req.body.name !== undefined && !String(req.body.name).trim()) {
+      return res.status(400).json({ message: 'Name is required' });
+    }
 
     const profile = await BarberProfile.findOneAndUpdate({ user: req.user._id }, updates, {
       new: true,
@@ -211,10 +222,7 @@ exports.updateMyProfile = async (req, res, next) => {
     if (!profile) return res.status(404).json({ message: 'Barber profile not found' });
 
     if (req.body.name !== undefined || req.body.phone !== undefined) {
-      if (req.body.name !== undefined) {
-        if (!String(req.body.name).trim()) return res.status(400).json({ message: 'Name is required' });
-        req.user.name = String(req.body.name).trim();
-      }
+      if (req.body.name !== undefined) req.user.name = String(req.body.name).trim();
       if (req.body.phone !== undefined) req.user.phone = String(req.body.phone).trim();
       await req.user.save();
     }
@@ -232,8 +240,10 @@ exports.updateMyProfile = async (req, res, next) => {
 
 exports.addBlockedSlot = async (req, res, next) => {
   try {
-    const { date, endDate, allDay, reason } = req.body;
+    const { date, endDate, reason } = req.body;
     let { startTime, endTime } = req.body;
+    const allDay = req.body.allDay === undefined ? false : parseBool(req.body.allDay);
+    if (allDay === undefined) return res.status(400).json({ message: 'allDay must be true or false' });
     if (allDay) {
       startTime = '00:00';
       endTime = '24:00';

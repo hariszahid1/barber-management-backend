@@ -175,7 +175,7 @@ const TRANSITIONS = {
 exports.updateStatus = async (req, res, next) => {
   try {
     const { status, cancelReason } = req.body;
-    if (!TRANSITIONS[status]) return res.status(400).json({ message: 'Invalid status' });
+    if (!Object.hasOwn(TRANSITIONS, status)) return res.status(400).json({ message: 'Invalid status' });
 
     const appointment = await Appointment.findById(req.params.id).populate(populateQuery);
     if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
@@ -269,6 +269,12 @@ exports.reschedule = async (req, res, next) => {
 
     if (!ACTIVE.includes(appointment.status)) {
       return res.status(400).json({ message: 'Only active appointments can be rescheduled' });
+    }
+
+    // A repeated request for the slot it already has (e.g. a client retry) is a no-op
+    if (appointment.date === date && appointment.startTime === startTime) {
+      await appointment.populate(populateQuery);
+      return res.json({ appointment: await attachShopNames(appointment) });
     }
 
     const [profile, settings] = await Promise.all([

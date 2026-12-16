@@ -1,5 +1,6 @@
 const Service = require('../models/Service');
 const { logActivity } = require('../services/events');
+const parseBool = require('../utils/parseBool');
 
 const validate = (body, partial = false) => {
   const out = {};
@@ -21,7 +22,10 @@ const validate = (body, partial = false) => {
     if (!Number.isFinite(p) || p < 0) return { error: 'Price must be zero or more' };
     out.price = p;
   }
-  if (body.isActive !== undefined) out.isActive = Boolean(body.isActive);
+  if (body.isActive !== undefined) {
+    out.isActive = parseBool(body.isActive);
+    if (out.isActive === undefined) return { error: 'isActive must be true or false' };
+  }
   return { data: out };
 };
 

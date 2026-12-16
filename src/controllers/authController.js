@@ -57,14 +57,21 @@ exports.register = async (req, res, next) => {
 
     let profile = null;
     if (selectedRole === 'barber') {
-      profile = await BarberProfile.create({
-        user: user._id,
-        shopName,
-        bio: bio || '',
-        city: city || '',
-        address: address || '',
-        isApproved: !settings.requireBarberApproval,
-      });
+      try {
+        profile = await BarberProfile.create({
+          user: user._id,
+          shopName,
+          bio: bio || '',
+          city: city || '',
+          address: address || '',
+          isApproved: !settings.requireBarberApproval,
+        });
+      } catch (error) {
+        // No transactions on a standalone MongoDB: remove the half-made account
+        // so the same email can register again.
+        await User.deleteOne({ _id: user._id }).catch(() => {});
+        throw error;
+      }
       if (!profile.isApproved) {
         const admins = await User.find({ role: 'admin', isActive: true }).select('_id');
         await notify(

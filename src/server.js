@@ -22,7 +22,11 @@ app.use(
   })
 );
 app.disable('x-powered-by');
-if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
+if (process.env.TRUST_PROXY !== undefined && process.env.TRUST_PROXY !== '') {
+  // Number of proxy hops to trust; 0 (or anything not a whole number) trusts none
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set('trust proxy', Number.isInteger(hops) && hops > 0 ? hops : false);
+}
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('X-Frame-Options', 'DENY');
